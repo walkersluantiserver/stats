@@ -22,25 +22,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 stats = {}
 local playerstats = {}
+local world_path = minetest.get_worldpath()
+local json_file = world_path .. "/stats.json"
 
---[[
-def = {
-	name = "digged_nodes",
-	description = function(value)
-		return " - Digged nodes: "..value)
-	end,
-}
-]]
 stats.registered_stats = {}
 function stats.register_stat(def)
 	table.insert(stats.registered_stats, def)
 end
 
 function stats.set_stat(player, name, value)
-	local pname = player
-	if type(pname) ~= "string" then
-		pname = player:get_player_name()
-	end
+	local pname = type(player) == "string" and player or player:get_player_name()
 	if not playerstats[pname] then
 		playerstats[pname] = {}
 	end
@@ -48,10 +39,7 @@ function stats.set_stat(player, name, value)
 end
 
 function stats.increase_stat(player, name, value)
-	local pname = player
-	if type(pname) ~= "string" then
-		pname = player:get_player_name()
-	end
+	local pname = type(player) == "string" and player or player:get_player_name()
 	if not playerstats[pname] then
 		playerstats[pname] = {}
 	end
@@ -62,17 +50,9 @@ function stats.increase_stat(player, name, value)
 end
 
 function stats.get_stat(player, name)
-	local pname = player
-	if type(pname) ~= "string" then
-		pname = player:get_player_name()
-	end
-	if not playerstats[pname] then
-		playerstats[pname] = {}
-	end
-	if not playerstats[pname][name] then
-		playerstats[pname][name] = 0
-	end
-	return playerstats[pname][name]
+	local pname = type(player) == "string" and player or player:get_player_name()
+	if not playerstats[pname] then return 0 end
+	return playerstats[pname][name] or 0
 end
 
 --
@@ -123,48 +103,63 @@ stats.register_stat({
 
 stats.register_stat({
 	name = "crafted",
-	description = function(value)
-		return " - Crafted items: "..value
-	end,
+	description = function(value) return " - Crafted items: " .. value end,
 })
 
-local file = io.open(minetest:get_worldpath().."/stats.txt", "r")
-if file then
-		local table = minetest.deserialize(file:read("*all"))
-		if type(table) == "table" then
-			playerstats = table
-		else
-			minetest.log("error", "Corrupted stats file")
-		end
+-- Load stats
+local function load_stats()
+	local file = io.open(json_file, "r")
+	if file then
+		-- Load modern JSON
+		local content = file:read("*all")
 		file:close()
+		local table_data = minetest.parse_json(content)
+		if type(table_data) == "table" then
+			playerstats = table_data
+		else
+			minetest.log("error", "[Stats] Corrupted stats.json file")
+		end
+	else
+		-- Migration: Load old stats.txt if JSON doesn't exist
+		local old_file = io.open(world_path .. "/stats.txt", "r")
+		if old_file then
+			local content = old_file:read("*all")
+			old_file:close()
+			local table_data = minetest.deserialize(content)
+			if type(table_data) == "table" then
+				playerstats = table_data
+				minetest.log("action", "[Stats] Successfully migrated old stats.txt to new JSON format.")
+			end
+		end
+	end
 end
 
 local function save_stats()
-	local file = io.open(minetest:get_worldpath().."/stats.txt", "w")
-	if file then
-		file:write(minetest.serialize(playerstats))
-		file:close()
+	local json_data = minetest.write_json(playerstats)
+	if json_data then
+		minetest.safe_file_write(json_file, json_data)
 	else
-		minetest.log("error", "Can't save stats")
+		minetest.log("error", "[Stats] Can't serialize stats to JSON")
 	end
 end
 
-local timer = 0
-local timer2 = 0
+load_stats()
+
+local play_timer = 0
+local save_timer = 0
 minetest.register_globalstep(function(dtime)
-	timer = timer + dtime
-	timer2 = timer2 + dtime
+	play_timer = play_timer + dtime
+	save_timer = save_timer + dtime
 	
-	-- NOTE: Set this to a higher value to remove some load from the server
-	if timer > 0 then
-		for _,player in ipairs(minetest.get_connected_players()) do
-			stats.increase_stat(player, "played_time", timer)
+	if play_timer >= 1.0 then
+		for _, player in ipairs(minetest.get_connected_players()) do
+			stats.increase_stat(player, "played_time", play_timer)
 		end
-		timer = 0
+		play_timer = 0
 	end
 	
-	if timer2 > 30 then
-		timer2 = 0
+	if save_timer >= 30 then
+		save_timer = 0
 		save_stats()
 	end
 end)
@@ -190,24 +185,31 @@ minetest.register_on_dieplayer(function(player)
 end)
 
 minetest.register_on_craft(function(itemstack, player, old_craft_grid, craft_inv)
-	stats.increase_stat(player, "crafted", itemstack:get_count())
+	if player and player:is_player() then
+		stats.increase_stat(player, "crafted", itemstack:get_count())
+	end
 end)
 
 minetest.register_chatcommand("stats", {
-	params = "<name>",
+	params = "[name]",
 	description = "Prints the stats of the player",
 	privs = {},
 	func = function(name, param)
-		local playername = name
-		local player = minetest.get_player_by_name(param)
-		if player then
-			playername = player:get_player_name()
+		local target_name = param
+		if target_name == "" then
+			target_name = name
 		end
 		
-		minetest.chat_send_player(name, "Stats for "..playername..":")
-		for _,def in ipairs(stats.registered_stats) do
-			local value = stats.get_stat(playername, def.name)
-			minetest.chat_send_player(name, def.description(value))
+		if not playerstats[target_name] then
+			return false, "No stats found for " .. target_name
 		end
+		
+		local output = {"Stats for " .. target_name .. ":"}
+		for _, def in ipairs(stats.registered_stats) do
+			local value = stats.get_stat(target_name, def.name)
+			table.insert(output, def.description(value))
+		end
+		
+		return true, table.concat(output, "\n")
 	end,
 })
