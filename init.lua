@@ -135,12 +135,23 @@ local function load_stats()
 end
 
 local function save_stats()
-	local json_data = minetest.write_json(playerstats)
+	-- an empty table would be written as "null", which load_stats reports as corrupted
+	local json_data = next(playerstats) == nil and "{}" or minetest.write_json(playerstats)
 	if json_data then
 		minetest.safe_file_write(json_file, json_data)
 	else
 		minetest.log("error", "[Stats] Can't serialize stats to JSON")
 	end
+end
+
+-- Removes all stats of a player (e.g. when the account is deleted) and saves immediately,
+-- so the name disappears from stats.json right away.
+function stats.remove_player(player)
+	local pname = type(player) == "string" and player or player:get_player_name()
+	if playerstats[pname] == nil then return false end
+	playerstats[pname] = nil
+	save_stats()
+	return true
 end
 
 load_stats()
